@@ -1,0 +1,654 @@
+# client.py
+import os
+import sys
+import asyncio
+import json
+import logging
+import time
+from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+
+import openai
+import aiohttp
+from dotenv import load_dotenv
+
+# optional anthopic SDK; adapt if you use another LLM
+try:
+    from anthropic import Anthropic
+except Exception:
+    Anthropic = None
+
+load_dotenv()
+
+# Config: set these environment variables or edit defaults
+MCP_SERVER_BASE = os.getenv("MCP_SERVER_BASE", "http://localhost:8000")
+LLM_API_KEY = os.getenv("ANTHROPIC_API_KEY") or os.getenv("LLM_API_KEY")
+LLM_MODEL = os.getenv("LLM_MODEL", "claude-3-5-sonnet-20241022")
+ITERATION_LIMIT = int(os.getenv("ITERATION_LIMIT", "12"))
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("dynamic-mcp-client")
+
+@dataclass
+class ToolMeta:
+    name: str
+    description: str
+    input_schema: Dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class ToolCallRecord:
+    call_id: str
+    tool: str
+    input: Dict[str, Any]
+    output: Any
+    error: Optional[str] = None
+    ts: float = field(default_factory=time.time)
+
+class MCPHTTPClient:
+    """
+    Simple HTTP client for MCP server.
+    Expect endpoints:
+      GET  {base}/tools              -> returns {"tools": [...metadata...]}
+      POST {base}/tools/{tool_name}  -> call tool with JSON body
+    Adjust URLs if your MCP server differs.
+    """
+
+    def __init__(self, base_url: str = MCP_SERVER_BASE, session: Optional[aiohttp.ClientSession] = None):
+        self.base_url = base_url.rstrip("/")
+        self._session = session or aiohttp.ClientSession()
+
+    async def close(self):
+        await self._session.close()
+
+    async def list_tools(self) -> List[ToolMeta]:
+        url = f"{self.base_url}/tools"
+        async with self._session.get(url, timeout=30) as resp:
+            resp.raise_for_status()
+            body = await resp.json()
+            tools = body.get("tools", [])
+            return [ToolMeta(name=t.get("name"), description=t.get("description", ""), input_schema=t.get("inputSchema", {})) for t in tools]
+
+    async def call_tool(self, tool_name: str, params: Dict[str, Any], timeout: int = 120):
+        url = f"{self.base_url}/tools/{tool_name}"
+        headers = {"Content-Type": "application/json"}
+        async with self._session.post(url, json=params, headers=headers, timeout=timeout) as resp:
+            resp.raise_for_status()
+            # Expect JSON output; change if server returns other format
+            return await resp.json()
+
+class ContextStore:
+    """
+    Stores all tool outputs. Keeps per-tool history and latest value.
+    Provides a compact 'debug' view suitable to send to LLM.
+    """
+
+    def __init__(self):
+        # history: tool_name -> list[ToolCallRecord]
+        self.history: Dict[str, List[ToolCallRecord]] = {}
+        # latest: tool_name -> ToolCallRecord (same object as history[-1])
+        self.latest: Dict[str, ToolCallRecord] = {}
+
+    def add_record(self, record: ToolCallRecord):
+        self.history.setdefault(record.tool, []).append(record)
+        self.latest[record.tool] = record
+
+    def get_latest(self, tool_name: str) -> Optional[ToolCallRecord]:
+        return self.latest.get(tool_name)
+
+    def as_debug(self, max_items_per_tool: int = 3) -> Dict[str, Any]:
+        """
+        Return a compact representation of context suitable for sending to LLM.
+        Avoid extremely large raw blobs; trim lists/dicts.
+        """
+        out = {}
+        for tool, records in self.history.items():
+            recent = []
+            for rec in records[-max_items_per_tool:]:
+                repr_out = {
+                    "call_id": rec.call_id,
+                    "ts": rec.ts,
+                    "error": rec.error is not None,
+                }
+                # compact representation of outputs
+                try:
+                    out_sample = rec.output
+                    if isinstance(out_sample, (str, int, float, bool)):
+                        repr_out["output"] = out_sample
+                    elif isinstance(out_sample, list):
+                        repr_out["output_preview"] = out_sample[:5]
+                    elif isinstance(out_sample, dict):
+                        # include up to 10 keys shallowly
+                        repr_out["output_preview"] = {k: (v if isinstance(v, (str, int, float, bool)) else type(v).__name__) for k, v in list(out_sample.items())[:10]}
+                    else:
+                        repr_out["output_preview"] = type(out_sample).__name__
+                except Exception:
+                    repr_out["output_preview"] = "unserializable"
+                recent.append(repr_out)
+            out[tool] = recent
+        return out
+
+class LLMInterface:
+    """
+    Iterative LLM interface. Each call returns one JSON object:
+      - {"action":"call_tool", "tool":"tool_name", "input": {...}}
+      - {"action":"done", "final_response":"..."}
+    The client will call the tool exactly with the `input` the LLM returns.
+    """
+
+    def __init__(self, model: str = LLM_MODEL, api_key: Optional[str] = LLM_API_KEY, anthropic_client: Optional[Any] = None):
+        self.model = model
+        self.api_key = api_key
+        if anthropic_client is not None:
+            self.client = anthropic_client
+        else:
+            if Anthropic is None:
+                self.client = None
+            else:
+                self.client = Anthropic(api_key=self.api_key)
+
+    async def ask_next_action(self, user_query: str, tools: List[ToolMeta], context: ContextStore, system_instructions: Optional[str] = None) -> Dict[str, Any]:
+        prompt = self._build_prompt(user_query, tools, context, system_instructions)
+        if self.client is None:
+            raise RuntimeError("No LLM client available. Provide an SDK or set Anthropic package.")
+        # call blocking SDK in thread
+        raw = await asyncio.to_thread(self._call_llm_sync, prompt)
+        # sanitize and parse JSON
+        raw = raw.strip()
+        if raw.startswith("```"):
+            # strip fenced code block
+            lines = raw.splitlines()
+            if len(lines) >= 2:
+                raw = "\n".join(lines[1:-1]) if lines[-1].strip().startswith("```") else "\n".join(lines[1:])
+        try:
+            parsed = json.loads(raw)
+            return parsed
+        except Exception:
+            logger.warning("LLM returned non-JSON or unparsable text. Raw:\n%s", raw)
+            return {"action": "done", "final_response": f"LLM returned unparsable output: {raw}"}
+
+    def _build_prompt(self, user_query: str, tools: List[ToolMeta], context: ContextStore, system_instructions: Optional[str]):
+        # concise tools and context summaries
+        tools_descr = "\n".join([f"- {t.name}: {t.description} (schema: {json.dumps(t.input_schema)})" for t in tools])
+        ctx = json.dumps(context.as_debug(), indent=2)
+        sys_inst = system_instructions or ""
+        prompt = (
+            f"{sys_inst}\n\n"
+            f"You are an assistant that executes tools to satisfy a user's request. The user asked:\n\n"
+            f"```\n{user_query}\n```\n\n"
+            "Available tools (name: description - input schema):\n\n"
+            f"{tools_descr}\n\n"
+            "Current context (recent tool outputs):\n"
+            f"{ctx}\n\n"
+            "Important rules:\n"
+            "1) Do NOT return a multi-step plan. Decide only the *next* action.\n"
+            "2) Return exactly one JSON object only — no extra text, no explanations.\n"
+            "3) The JSON must be either:\n"
+            '   {"action": "call_tool", "tool": "<tool_name>", "input": { ... }}\n'
+            'or {"action":"done", "final_response": "..."}\n'
+            "4) If you need data from previous outputs, reference them conceptually in your reasoning but provide concrete values in 'input'.\n"
+            "5) If you cannot decide or cannot provide concrete inputs, return 'done' with an explanatory final_response.\n\n"
+            "Return the JSON now."
+        )
+        return prompt
+
+    def _call_llm_sync(self, prompt: str) -> str:
+        """
+        Blockingly call the underlying LLM SDK and return text (string).
+        Adapt this method to your SDK's call signature.
+        """
+        # Example for Anthropic (adapt if your SDK differs):
+        try:
+            resp = self.client.messages.create(
+                model=self.model,
+                messages=[{"role": "system", "content": prompt}],
+                max_tokens=1000,
+            )
+            # Adapt to actual SDK object shape
+            # Many Anthropic wrappers return content differently; try to extract sensibly:
+            if hasattr(resp, "content"):
+                if isinstance(resp.content, list) and len(resp.content) > 0 and hasattr(resp.content[0], "text"):
+                    return resp.content[0].text
+                # else fallback
+                return str(resp.content)
+            # fallback to string representation
+            return str(resp)
+        except Exception as e:
+            logger.exception("LLM call failed: %s", e)
+            return json.dumps({"action": "done", "final_response": f"LLM call failed: {str(e)}"})
+
+import uuid
+
+class DynamicMCPClient:
+    def __init__(self, mcp_base: str = MCP_SERVER_BASE):
+        self.mcp = MCPHTTPClient(base_url=mcp_base)
+        self.context = ContextStore()
+        self.llm = LLMInterface()
+        self.tools: List[ToolMeta] = []
+
+    async def initialize(self):
+        self.tools = await self.mcp.list_tools()
+        logger.info("Discovered tools: %s", [t.name for t in self.tools])
+
+    async def _call_and_store(self, tool_name: str, params: Dict[str, Any]) -> ToolCallRecord:
+        call_id = f"{tool_name}_{int(time.time())}_{str(uuid.uuid4())[:8]}"
+        try:
+            output = await self.mcp.call_tool(tool_name, params)
+            record = ToolCallRecord(call_id=call_id, tool=tool_name, input=params, output=output, error=None)
+            self.context.add_record(record)
+            logger.info("Tool %s executed successfully (call_id=%s)", tool_name, call_id)
+            return record
+        except Exception as e:
+            err = str(e)
+            record = ToolCallRecord(call_id=call_id, tool=tool_name, input=params, output=None, error=err)
+            self.context.add_record(record)
+            logger.error("Tool %s failed: %s", tool_name, err)
+            return record
+
+    async def handle_query(self, user_query: str, system_instructions: Optional[str] = None, iteration_limit: int = ITERATION_LIMIT):
+        """
+        Main iterative loop:
+          - LLM decides next action given user_query, tools, and context
+          - If action == call_tool: call it with EXACT params returned, store output
+          - If action == done: return final_response
+          - Repeat until done or iteration_limit reached
+        """
+        iteration = 0
+        while iteration < iteration_limit:
+            iteration += 1
+            logger.info("LLM iteration %d for query: %s", iteration, user_query)
+            next_action = await self.llm.ask_next_action(user_query, self.tools, self.context, system_instructions)
+            if not isinstance(next_action, dict) or "action" not in next_action:
+                # safety fallback
+                return {"error": "invalid_llm_response", "raw": next_action}
+
+            action = next_action.get("action")
+            if action == "done":
+                final_resp = next_action.get("final_response", "Done.")
+                logger.info("LLM signaled done: %s", final_resp)
+                return {"final_response": final_resp, "context": self.context.as_debug()}
+            elif action == "call_tool":
+                tool = next_action.get("tool")
+                params = next_action.get("input", {})
+                if tool is None:
+                    # invalid LLM output; store error and let LLM fix next iteration
+                    error_msg = "LLM returned call_tool without specifying 'tool' field."
+                    logger.warning(error_msg)
+                    # store an error record in context for visibility to LLM
+                    rec = ToolCallRecord(call_id=f"llm_error_{iteration}", tool="__llm_error__", input=params, output=None, error=error_msg)
+                    self.context.add_record(rec)
+                    continue
+
+                # Call the tool exactly with params LLM returned (no substitution)
+                logger.info("Calling tool '%s' with params: %s", tool, params)
+                record = await self._call_and_store(tool, params)
+
+                # continue loop; LLM will be given updated context next iteration
+                continue
+            else:
+                # unknown action: record and abort
+                err = f"Unknown action from LLM: {action}"
+                logger.error(err)
+                return {"error": "unknown_action", "details": err, "context": self.context.as_debug()}
+
+        # iteration_limit reached: ask LLM to produce best-effort final answer
+        logger.warning("Iteration limit reached. Asking LLM to summarize the best result.")
+        # We can ask LLM to produce a final summary with current context by calling ask_next_action with a special instruction
+        final = await self.llm.ask_next_action(user_query, self.tools, self.context, system_instructions="Iteration limit reached. Produce a final_response summarizing the best you can based on the current context.")
+        if isinstance(final, dict) and final.get("action") == "done":
+            return {"final_response": final.get("final_response"), "context": self.context.as_debug()}
+        # fallback
+        return {"error": "iteration_limit_reached", "context": self.context.as_debug()}
+
+async def main():
+    client = DynamicMCPClient(mcp_base=MCP_SERVER_BASE)
+    await client.initialize()
+
+    print("Dynamic MCP client ready. Type 'quit' to exit.")
+    try:
+        while True:
+            query = input("\nQuery: ").strip()
+            if not query:
+                continue
+            if query.lower() in ("quit", "exit"):
+                break
+
+            result = await client.handle_query(query)
+            print("\n--- Result ---")
+            print(json.dumps(result, indent=2))
+    finally:
+        await client.mcp.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ---------------- Part 1: Imports & Environment ----------------
+import os
+import json
+import psycopg2
+import logging
+from loguru import logger
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+import uvicorn
+
+# Optional OpenAI / OpenRouter support
+from openai import OpenAI
+
+# ---------------- Load environment ----------------
+load_dotenv()
+
+# OpenRouter / OpenAI Client
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+Model = os.getenv("OPENROUTER_MODEL")
+
+client = None
+if OPENROUTER_API_KEY:
+    client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1")
+else:
+    logger.error("❌ OpenRouter API key not configured properly")
+    client = None
+
+# ---------------- Database Config ----------------
+DB_NAME = os.getenv("DB_NAME")
+DB_USER = os.getenv("DB_USER")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
+DB_HOST = os.getenv("DB_HOST")
+DB_PORT = os.getenv("DB_PORT")
+
+def get_connection():
+    """Return a new PostgreSQL connection"""
+    return psycopg2.connect(
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT
+    )
+
+# Set up basic logging
+logger = logging.getLogger(__name__)
+if not logger.hasHandlers():
+    logging.basicConfig(level=logging.INFO)
+
+# ---------------- Part 2: Utility Functions ----------------
+
+def clean_output(raw: str) -> str:
+    """Remove ``` fences from GPT output if present"""
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```", 1)[-1]
+        raw = raw.split("```")[0]
+    return raw.strip()
+
+def get_schema_info(query: str):
+    """
+    Fetch and return schema info for 'mcp'.
+    Query options:
+      - 'schema mcp' -> return all tables + columns
+      - '<table>'    -> return columns of a single table
+    """
+    conn, cursor = None, None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT table_name, column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'mcp'
+            ORDER BY table_name, ordinal_position;
+        """)
+        rows = cursor.fetchall()
+
+        schema_info = {}
+        for table, column in rows:
+            schema_info.setdefault(table, []).append(column)
+
+        q = query.strip().lower()
+
+        if q == "schema mcp":
+            return {"schema": "mcp", "tables": schema_info}
+        elif q in schema_info:
+            return {"table": q, "columns": schema_info[q]}
+        else:
+            return {"error": f"'{query}' not found in schema 'mcp'."}
+
+    except Exception as e:
+        logger.error(f"Error fetching schema info: {e}")
+        return {"error": str(e)}
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+# ---------------- Part 3: SQL Execution Functions ----------------
+
+def execute_select_query(sql):
+    """Execute SELECT queries safely"""
+    if not sql.strip().lower().startswith("select"):
+        return {
+            "status": "error",
+            "reason": "Only SELECT queries are allowed for data retrieval.",
+            "query": sql
+        }
+
+    conn, cursor = None, None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(sql)
+
+        if cursor.description:
+            columns = [desc[0] for desc in cursor.description]
+            rows = cursor.fetchall()
+            if not rows:
+                return {"status": "error", "reason": "No matching records found.", "query": sql}
+            return [dict(zip(columns, row)) for row in rows]
+        else:
+            return {"status": "error", "reason": "Query did not return rows.", "query": sql}
+
+    except Exception as e:
+        logger.error(f"SQL execution error: {e}")
+        return {
+            "status": "error",
+            "reason": "SQL execution failed.",
+            "error_type": type(e).__name__,
+            "error_message": str(e),
+            "query": sql
+        }
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+def execute_edit_query(sql):
+    """Execute INSERT/UPDATE/DELETE/DDL queries"""
+    conn, cursor = None, None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(sql)
+        conn.commit()
+
+        query_type = sql.strip().split()[0].upper()
+        return {
+            "status": "success",
+            "message": f"{query_type} executed successfully.",
+            "rows_affected": cursor.rowcount,
+            "query": sql
+        }
+
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        reason = "Unknown error"
+
+        import psycopg2
+        if isinstance(e, psycopg2.ProgrammingError):
+            reason = "Syntax error or missing table/column"
+        elif isinstance(e, psycopg2.IntegrityError):
+            reason = "Constraint violation"
+        elif isinstance(e, psycopg2.OperationalError):
+            reason = "Connection or network issue"
+        elif isinstance(e, psycopg2.DataError):
+            reason = "Data type mismatch"
+        elif isinstance(e, psycopg2.InternalError):
+            reason = "Internal DB error"
+        elif isinstance(e, psycopg2.NotSupportedError):
+            reason = "Unsupported SQL operation"
+        elif isinstance(e, psycopg2.errors.InsufficientPrivilege):
+            reason = "Permission denied"
+
+        return {
+            "status": "error",
+            "reason": reason,
+            "error_type": type(e).__name__,
+            "error_message": str(e),
+            "traceback": tb,
+            "query": sql
+        }
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+# ---------------- Part 4: NL-to-SQL Generation ----------------
+
+def generate_sql(nl_query: str):
+    """Convert NL query to SQL using OpenRouter/OpenAI"""
+    if client is None:
+        return {"error": "OpenRouter client not configured"}
+
+    # Fetch schema info for 'mcp'
+    conn, cursor = None, None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT table_name, column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'mcp'
+            ORDER BY table_name, ordinal_position;
+        """)
+        rows = cursor.fetchall()
+        schema_info = {}
+        for table, column in rows:
+            schema_info.setdefault(table, []).append(column)
+    except Exception as e:
+        logger.error(f"Error fetching schema: {e}")
+        return {"error": "Failed to fetch schema."}
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+    system_prompt = (
+        f"You are an expert SQL generator. Use only schema 'mcp'.\n"
+        f"Schema info: {json.dumps(schema_info, indent=2)}\n"
+        f"Generate PostgreSQL SQL for the following natural language query: {nl_query}\n"
+        "Return only raw SQL, single line, ending with semicolon."
+    )
+
+    try:
+        resp = client.chat.completions.create(
+            model=Model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Natural language: {nl_query}\nSQL:"}
+            ],
+            temperature=0,
+            max_tokens=800
+        )
+        sql_query = resp.choices[0].message.content
+        return clean_output(sql_query)
+
+    except Exception as e:
+        logger.error(f"LLM SQL generation error: {e}")
+        return {"error": f"Unable to generate SQL: {str(e)}"}
+
+# ---------------- Part 5: FastAPI App ----------------
+
+rest_app = FastAPI(title="Postgres MCP Server - HTTP Tools")
+
+# Request Models
+class NLToSQLRequest(BaseModel):
+    nl_query: str
+
+class SchemaInfoRequest(BaseModel):
+    query: str
+
+class SQLRequest(BaseModel):
+    sql_query: str
+
+# Tools Endpoints
+@rest_app.post("/tools/nl_to_sql_tool")
+async def rest_nl_to_sql(req: NLToSQLRequest):
+    sql = generate_sql(req.nl_query)
+    return {"result": sql}
+
+@rest_app.post("/tools/schema_info_tool")
+async def rest_schema_info(req: SchemaInfoRequest):
+    result = get_schema_info(req.query)
+    return {"result": result}
+
+@rest_app.post("/tools/query_retrieve_tool")
+async def rest_query_retrieve(req: SQLRequest):
+    return {"result": execute_select_query(req.sql_query)}
+
+@rest_app.post("/tools/query_edit_tool")
+async def rest_query_edit(req: SQLRequest):
+    return {"result": execute_edit_query(req.sql_query)}
+
+# List available tools
+@rest_app.get("/tools")
+def list_tools():
+    return {
+        "tools": [
+            {"name": "nl_to_sql_tool", "description": "Convert natural language to SQL for 'mcp' schema", "params": {"nl_query": "string"}},
+            {"name": "schema_info_tool", "description": "Return schema or table info for 'mcp'", "params": {"query": "string"}},
+            {"name": "query_retrieve_tool", "description": "Execute SQL SELECT query on 'mcp'", "params": {"sql_query": "string"}},
+            {"name": "query_edit_tool", "description": "Execute INSERT/UPDATE/DELETE on 'mcp'", "params": {"sql_query": "string"}},
+        ]
+    }
+
+@rest_app.get("/ping")
+def ping():
+    return {"status": "ok"}
+
+if __name__ == "__main__":
+    uvicorn.run(rest_app, host="0.0.0.0", port=8000)
+
